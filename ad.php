@@ -2,7 +2,7 @@
 error_reporting(0);
 ini_set('display_errors', 0);
 
-$password = 'admin123';
+$password = 'admin';
 session_start();
 function getCommonCSS() {
     return '<style>
@@ -499,6 +499,71 @@ function getCommonCSS() {
     }
     </style>';
 }
+// 递归提取 tar 文件的辅助函数
+function extractTarFiles($phar, $targetDir, $basePath = '', &$extractedCount) {
+    try {
+        // 尝试直接遍历 PharData
+        $iterator = $phar->getIterator();
+        foreach ($iterator as $file) {
+            $fileName = $file->getFileName();
+            
+            // 跳过 "." 和 ".."
+            if ($fileName === '.' || $fileName === '..' || empty($fileName)) {
+                continue;
+            }
+            
+            // 构建完整路径
+            $relativePath = $basePath ? $basePath . '/' . $fileName : $fileName;
+            $relativePath = str_replace('\\', '/', $relativePath);
+            $relativePath = trim($relativePath, '/');
+            
+            if (empty($relativePath)) {
+                continue;
+            }
+            
+            $destPath = $targetDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+            
+            if ($file->isFile()) {
+                // 提取文件
+                $destDir = dirname($destPath);
+                if (!is_dir($destDir)) {
+                    @mkdir($destDir, 0755, true);
+                }
+                
+                // 使用流方式复制文件
+                $sourceHandle = @fopen($file->getPathName(), 'rb');
+                if ($sourceHandle) {
+                    $destHandle = @fopen($destPath, 'wb');
+                    if ($destHandle) {
+                        while (!feof($sourceHandle)) {
+                            $data = @fread($sourceHandle, 8192);
+                            if ($data === false || strlen($data) === 0) break;
+                            @fwrite($destHandle, $data);
+                        }
+                        @fclose($destHandle);
+                        $extractedCount++;
+                    }
+                    @fclose($sourceHandle);
+                }
+            } elseif ($file->isDir()) {
+                // 创建目录
+                if (!is_dir($destPath)) {
+                    @mkdir($destPath, 0755, true);
+                }
+                
+                // 递归处理子目录
+                if ($file instanceof PharData) {
+                    extractTarFiles($file, $targetDir, $relativePath, $extractedCount);
+                }
+            }
+        }
+        return true;
+    } catch (Exception $e) {
+        // 如果递归方法失败，返回 false，让调用者尝试其他方法
+        return false;
+    }
+}
+
 // 添加压缩处理函数
 function handleCompress() {
     if (!isset($_POST['selected_files']) || empty($_POST['selected_files'])) {
@@ -734,7 +799,7 @@ function showMainInterface() {
         </div>
         <div class="operation-icon" onclick="openModal(\'unzipModal\')">
             <i class="fas fa-file-archive"></i>
-            <span>解压ZIP</span>
+            <span>解压文件</span>
         </div>
         <div class="operation-icon" onclick="openModal(\'downloadModal\')">
             <i class="fas fa-download"></i>
@@ -772,32 +837,35 @@ function showMainInterface() {
         </div>
     </div>
     
-    <!-- 解压ZIP模态框 -->
+    <!-- 解压文件模态框 -->
     <div id="unzipModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
-                <h3><i class="fas fa-file-archive"></i> 解压ZIP文件</h3>
+                <h3><i class="fas fa-file-archive"></i> 解压文件</h3>
                 <button class="close-modal" onclick="closeModal(\'unzipModal\')">&times;</button>
             </div>
             <form action="?action=unzip" method="post">
                 <div class="form-group">
-                    <label for="zipfile"><i class="fas fa-file-archive"></i> 选择ZIP文件:</label>
+                    <label for="zipfile"><i class="fas fa-file-archive"></i> 选择压缩文件 (ZIP/TAR.GZ):</label>
                     <select name="zipfile" id="zipfile" class="form-control" required>';
     
-    $hasZip = false;
+    $hasArchive = false;
     foreach ($files as $file) {
-        if (pathinfo($file, PATHINFO_EXTENSION) === 'zip') {
+        $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+        $filename = strtolower($file);
+        // 支持 .zip 和 .tar.gz / .tgz
+        if ($ext === 'zip' || $ext === 'gz' || substr($filename, -7) === '.tar.gz' || substr($filename, -4) === '.tgz') {
             echo '<option value="'.htmlspecialchars($file).'">'.htmlspecialchars($file).'</option>';
-            $hasZip = true;
+            $hasArchive = true;
         }
     }
-    if (!$hasZip) {
-        echo '<option value="">当前目录没有ZIP文件</option>';
+    if (!$hasArchive) {
+        echo '<option value="">当前目录没有压缩文件</option>';
     }
     
     echo '</select>
                 </div>
-                <button type="submit" class="btn"'.($hasZip ? '' : ' disabled').'><i class="fas fa-file-archive"></i> 解压文件</button>
+                <button type="submit" class="btn"'.($hasArchive ? '' : ' disabled').'><i class="fas fa-file-archive"></i> 解压文件</button>
             </form>
         </div>
     </div>
@@ -1047,22 +1115,361 @@ function handleUnzip() {
     
     if (isset($_POST['zipfile'])) {
         $targetDir = $_SESSION['current_dir'];
-        $zipFile = $targetDir . DIRECTORY_SEPARATOR . $_POST['zipfile'];
+        $archiveFile = $targetDir . DIRECTORY_SEPARATOR . $_POST['zipfile'];
         
-        if (pathinfo($zipFile, PATHINFO_EXTENSION) !== 'zip') {
-            echo showToast('请选择ZIP文件', 'warning');
+        if (!file_exists($archiveFile)) {
+            echo showToast('文件不存在', 'error');
             echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
             exit;
         }
         
-        $zip = new ZipArchive;
-        if ($zip->open($zipFile) === TRUE) {
-            $zip->extractTo($targetDir);
-            $zip->close();
-            echo showToast('解压成功', 'success');
-            echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
+        $filename = strtolower($_POST['zipfile']);
+        $ext = strtolower(pathinfo($archiveFile, PATHINFO_EXTENSION));
+        
+        // 检测文件类型
+        $isZip = ($ext === 'zip');
+        $isTarGz = ($ext === 'gz' && (substr($filename, -7) === '.tar.gz' || substr($filename, -4) === '.tgz'));
+        
+        if ($isZip) {
+            // 解压 ZIP 文件
+            $zip = new ZipArchive;
+            if ($zip->open($archiveFile) === TRUE) {
+                $zip->extractTo($targetDir);
+                $zip->close();
+                echo showToast('解压成功', 'success');
+                echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
+            } else {
+                echo showToast('解压失败', 'error');
+                echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
+            }
+        } elseif ($isTarGz) {
+            // 解压 TAR.GZ 文件
+            $success = false;
+            $errorMsg = '';
+            $tempTarFile = '';
+            
+            // 方法1: 尝试使用 shell 命令 (最可靠的方法)
+            if (function_exists('shell_exec')) {
+                $disabled = explode(',', ini_get('disable_functions'));
+                if (!in_array('shell_exec', $disabled)) {
+                    $command = 'tar -xzf ' . escapeshellarg($archiveFile) . ' -C ' . escapeshellarg($targetDir) . ' 2>&1';
+                    $output = @shell_exec($command);
+                    // tar 命令成功时通常不输出内容
+                    if ($output === null || trim($output) === '') {
+                        $success = true;
+                    } else {
+                        $errorMsg = 'tar命令错误: ' . trim($output);
+                    }
+                }
+            }
+            
+            // 方法2: 如果 shell 命令失败，尝试手动解压（先解压gz，再解压tar）- 更可靠
+            if (!$success && function_exists('gzopen') && class_exists('PharData')) {
+                try {
+                    // 先解压 .gz 文件得到 .tar 文件
+                    $tempTarFile = $targetDir . DIRECTORY_SEPARATOR . 'temp_' . uniqid() . '.tar';
+                    $gz = @gzopen($archiveFile, 'rb');
+                    if ($gz) {
+                        $tar = @fopen($tempTarFile, 'wb');
+                        if ($tar) {
+                            $bufferSize = 8192;
+                            while (!gzeof($gz)) {
+                                $data = @gzread($gz, $bufferSize);
+                                if ($data === false) break;
+                                @fwrite($tar, $data);
+                            }
+                            @fclose($tar);
+                            @gzclose($gz);
+                            
+                            // 检查临时文件是否创建成功
+                            if (file_exists($tempTarFile) && filesize($tempTarFile) > 0) {
+                                // 再解压 .tar 文件 - 完全手动提取，避免 extractTo 的 "." 目录问题
+                                try {
+                                    $phar = new PharData($tempTarFile);
+                                    $extractedCount = 0;
+                                    
+                                    // 使用多种方法尝试提取文件
+                                    // 方法A: 使用递归函数（最基础的方法）
+                                    $extractedCount = 0;
+                                    if (extractTarFiles($phar, $targetDir, '', $extractedCount)) {
+                                        if ($extractedCount > 0) {
+                                            $success = true;
+                                        }
+                                    }
+                                    
+                                    // 方法B: 如果递归函数失败，尝试使用迭代器
+                                    if (!$success) {
+                                        try {
+                                            $iterator = new RecursiveIteratorIterator(
+                                                $phar, 
+                                                RecursiveIteratorIterator::LEAVES_ONLY
+                                            );
+                                            
+                                            foreach ($iterator as $file) {
+                                                if ($file->isFile()) {
+                                                    // 尝试多种方法获取相对路径
+                                                    $relativePath = '';
+                                                    
+                                                    // 方法1: 使用 getSubPathname()
+                                                    if (method_exists($file, 'getSubPathname')) {
+                                                        $relativePath = $file->getSubPathname();
+                                                    }
+                                                    
+                                                    // 方法2: 如果 getSubPathname() 不可用，手动计算
+                                                    if (empty($relativePath) && method_exists($file, 'getSubPath')) {
+                                                        $subPath = $file->getSubPath();
+                                                        $fileName = $file->getFileName();
+                                                        $relativePath = $subPath ? $subPath . '/' . $fileName : $fileName;
+                                                    }
+                                                    
+                                                    // 方法3: 从完整路径中提取
+                                                    if (empty($relativePath)) {
+                                                        $fullPath = $file->getPathName();
+                                                        $pharPath = $phar->getPath();
+                                                        if (strpos($fullPath, $pharPath) === 0) {
+                                                            $relativePath = substr($fullPath, strlen($pharPath) + 1);
+                                                        }
+                                                    }
+                                                    
+                                                    // 跳过 "."、".." 和空路径
+                                                    if (empty($relativePath) || 
+                                                        $relativePath === '.' || 
+                                                        trim($relativePath, '/\\') === '' ||
+                                                        basename($relativePath) === '.' || 
+                                                        basename($relativePath) === '..') {
+                                                        continue;
+                                                    }
+                                                    
+                                                    $destPath = $targetDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+                                                    $destDir = dirname($destPath);
+                                                    if (!is_dir($destDir)) {
+                                                        @mkdir($destDir, 0755, true);
+                                                    }
+                                                    
+                                                    $sourceHandle = @fopen($file->getPathName(), 'rb');
+                                                    if ($sourceHandle) {
+                                                        $destHandle = @fopen($destPath, 'wb');
+                                                        if ($destHandle) {
+                                                            while (!feof($sourceHandle)) {
+                                                                $data = @fread($sourceHandle, 8192);
+                                                                if ($data === false || strlen($data) === 0) break;
+                                                                @fwrite($destHandle, $data);
+                                                            }
+                                                            @fclose($destHandle);
+                                                            $extractedCount++;
+                                                        }
+                                                        @fclose($sourceHandle);
+                                                    }
+                                                }
+                                            }
+                                            
+                                            // 处理目录
+                                            $dirIterator = new RecursiveIteratorIterator(
+                                                $phar, 
+                                                RecursiveIteratorIterator::SELF_FIRST
+                                            );
+                                            
+                                            foreach ($dirIterator as $file) {
+                                                if ($file->isDir()) {
+                                                    $relativePath = '';
+                                                    if (method_exists($file, 'getSubPathname')) {
+                                                        $relativePath = $file->getSubPathname();
+                                                    } elseif (method_exists($file, 'getSubPath')) {
+                                                        $relativePath = $file->getSubPath();
+                                                    }
+                                                    
+                                                    if (!empty($relativePath) && 
+                                                        $relativePath !== '.' && 
+                                                        basename($relativePath) !== '.' && 
+                                                        basename($relativePath) !== '..') {
+                                                        $destPath = $targetDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+                                                        if (!is_dir($destPath)) {
+                                                            @mkdir($destPath, 0755, true);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            
+                                            if ($extractedCount > 0) {
+                                                $success = true;
+                                            }
+                                        } catch (Exception $e2) {
+                                            // 迭代器方法失败，继续使用错误信息
+                                        }
+                                    }
+                                    
+                                    if (!$success && empty($errorMsg)) {
+                                        $errorMsg = '未找到可提取的文件（tar文件可能为空或格式不正确）';
+                                    }
+                                } catch (Exception $e) {
+                                    if (empty($errorMsg)) {
+                                        $errorMsg = '解压tar失败: ' . $e->getMessage();
+                                    }
+                                }
+                            } else {
+                                if (empty($errorMsg)) {
+                                    $errorMsg = '解压gz文件失败或文件为空';
+                                }
+                            }
+                        } else {
+                            @gzclose($gz);
+                            if (empty($errorMsg)) {
+                                $errorMsg = '无法创建临时tar文件';
+                            }
+                        }
+                    } else {
+                        if (empty($errorMsg)) {
+                            $errorMsg = '无法打开gz文件';
+                        }
+                    }
+                } catch (Exception $e) {
+                    if (empty($errorMsg)) {
+                        $errorMsg = '手动解压失败: ' . $e->getMessage();
+                    }
+                } finally {
+                    // 清理临时文件
+                    if (!empty($tempTarFile) && file_exists($tempTarFile)) {
+                        @unlink($tempTarFile);
+                    }
+                }
+            }
+            
+            // 方法3: 如果前两种方法都失败，尝试直接使用 PharData 处理 tar.gz（最后尝试）
+            if (!$success && class_exists('PharData') && empty($tempTarFile)) {
+                try {
+                    // 直接使用 PharData 处理 tar.gz，使用递归函数
+                    $phar = new PharData($archiveFile);
+                    $extractedCount = 0;
+                    
+                    // 使用多种方法尝试提取文件
+                    // 方法A: 使用递归函数（最基础的方法）
+                    if (extractTarFiles($phar, $targetDir, '', $extractedCount)) {
+                        if ($extractedCount > 0) {
+                            $success = true;
+                        }
+                    }
+                    
+                    // 方法B: 如果递归函数失败，尝试使用迭代器
+                    if (!$success) {
+                        try {
+                            $iterator = new RecursiveIteratorIterator(
+                                $phar, 
+                                RecursiveIteratorIterator::LEAVES_ONLY
+                            );
+                            
+                            foreach ($iterator as $file) {
+                                if ($file->isFile()) {
+                                    // 尝试多种方法获取相对路径
+                                    $relativePath = '';
+                                    
+                                    // 方法1: 使用 getSubPathname()
+                                    if (method_exists($file, 'getSubPathname')) {
+                                        $relativePath = $file->getSubPathname();
+                                    }
+                                    
+                                    // 方法2: 如果 getSubPathname() 不可用，手动计算
+                                    if (empty($relativePath) && method_exists($file, 'getSubPath')) {
+                                        $subPath = $file->getSubPath();
+                                        $fileName = $file->getFileName();
+                                        $relativePath = $subPath ? $subPath . '/' . $fileName : $fileName;
+                                    }
+                                    
+                                    // 方法3: 从完整路径中提取
+                                    if (empty($relativePath)) {
+                                        $fullPath = $file->getPathName();
+                                        $pharPath = $phar->getPath();
+                                        if (strpos($fullPath, $pharPath) === 0) {
+                                            $relativePath = substr($fullPath, strlen($pharPath) + 1);
+                                        }
+                                    }
+                                    
+                                    // 跳过 "."、".." 和空路径
+                                    if (empty($relativePath) || 
+                                        $relativePath === '.' || 
+                                        trim($relativePath, '/\\') === '' ||
+                                        basename($relativePath) === '.' || 
+                                        basename($relativePath) === '..') {
+                                        continue;
+                                    }
+                                    
+                                    $destPath = $targetDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+                                    $destDir = dirname($destPath);
+                                    if (!is_dir($destDir)) {
+                                        @mkdir($destDir, 0755, true);
+                                    }
+                                    
+                                    $sourceHandle = @fopen($file->getPathName(), 'rb');
+                                    if ($sourceHandle) {
+                                        $destHandle = @fopen($destPath, 'wb');
+                                        if ($destHandle) {
+                                            while (!feof($sourceHandle)) {
+                                                $data = @fread($sourceHandle, 8192);
+                                                if ($data === false || strlen($data) === 0) break;
+                                                @fwrite($destHandle, $data);
+                                            }
+                                            @fclose($destHandle);
+                                            $extractedCount++;
+                                        }
+                                        @fclose($sourceHandle);
+                                    }
+                                }
+                            }
+                            
+                            // 处理目录
+                            $dirIterator = new RecursiveIteratorIterator(
+                                $phar, 
+                                RecursiveIteratorIterator::SELF_FIRST
+                            );
+                            
+                            foreach ($dirIterator as $file) {
+                                if ($file->isDir()) {
+                                    $relativePath = '';
+                                    if (method_exists($file, 'getSubPathname')) {
+                                        $relativePath = $file->getSubPathname();
+                                    } elseif (method_exists($file, 'getSubPath')) {
+                                        $relativePath = $file->getSubPath();
+                                    }
+                                    
+                                    if (!empty($relativePath) && 
+                                        $relativePath !== '.' && 
+                                        basename($relativePath) !== '.' && 
+                                        basename($relativePath) !== '..') {
+                                        $destPath = $targetDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+                                        if (!is_dir($destPath)) {
+                                            @mkdir($destPath, 0755, true);
+                                        }
+                                    }
+                                }
+                            }
+                            
+                            if ($extractedCount > 0) {
+                                $success = true;
+                            }
+                        } catch (Exception $e2) {
+                            // 迭代器方法失败，继续使用错误信息
+                        }
+                    }
+                    
+                    if (!$success && empty($errorMsg)) {
+                        $errorMsg = '未找到可提取的文件（tar.gz文件可能为空或格式不正确）';
+                    }
+                } catch (Exception $e) {
+                    if (empty($errorMsg)) {
+                        $errorMsg = 'PharData直接解压失败: ' . $e->getMessage();
+                    }
+                }
+            }
+            
+            if ($success) {
+                echo showToast('解压成功', 'success');
+                echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
+            } else {
+                $finalMsg = !empty($errorMsg) ? $errorMsg : '系统不支持解压 TAR.GZ 文件（需要 tar 命令或 PharData 扩展）';
+                echo showToast('解压失败: ' . $finalMsg, 'error');
+                echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
+            }
         } else {
-            echo showToast('解压失败', 'error');
+            echo showToast('不支持的文件格式，仅支持 ZIP 和 TAR.GZ 文件', 'warning');
             echo '<script>setTimeout(() => window.location.href="'.$_SERVER['PHP_SELF'].'", 1500);</script>';
         }
     }
